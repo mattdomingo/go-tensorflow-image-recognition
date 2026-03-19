@@ -35,3 +35,30 @@ $ curl localhost:8080/recognize -F 'image=@./cat.jpg'
   ]
 }
 ```
+
+## Custom models
+
+Place a JSON config at `/model/model.json` or point `MODEL_CONFIG` at it. Example:
+
+```json
+{
+  "model_path": "/model/flowers_graph.pb",
+  "labels_path": "/model/flowers_labels.txt",
+  "input_tensor_name": "Mul",
+  "output_tensor_name": "final_result:0",
+  "input_width": 224,
+  "input_height": 224,
+  "input_mean": 128,
+  "input_scale": 128
+}
+```
+
+If the config file is missing, the service falls back to the original Inception defaults.
+
+To switch models at runtime, POST to `/reload` with an optional `config_path`:
+
+```bash
+curl -X POST localhost:8080/reload -H 'Content-Type: application/json' -d '{"config_path":"/model/model.json"}'
+```
+
+If the reload fails, the server keeps serving the previously active model.

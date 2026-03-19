@@ -2,64 +2,77 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"math"
 
 	tf "github.com/tensorflow/tensorflow/tensorflow/go"
-	"github.com/tensorflow/tensorflow/tensorflow/go/op"
 )
 
-func makeTensorFromImage(imageBuffer *bytes.Buffer, imageFormat string) (*tf.Tensor, error) {
-	tensor, err := tf.NewTensor(imageBuffer.String())
-	if err != nil {
-		return nil, err
+func makeTensorFromImage(imageData []byte, config ModelConfig) (*tf.Tensor, error) {
+	if len(imageData) == 0 {
+		return nil, fmt.Errorf("empty image data")
 	}
-	graph, input, output, err := makeTransformImageGraph(imageFormat)
-	if err != nil {
-		return nil, err
+	if config.InputWidth <= 0 || config.InputHeight <= 0 {
+		return nil, fmt.Errorf("invalid input dimensions %dx%d", config.InputWidth, config.InputHeight)
 	}
-	session, err := tf.NewSession(graph, nil)
-	if err != nil {
-		return nil, err
+	if config.InputScale == 0 {
+		return nil, fmt.Errorf("input scale cannot be zero")
 	}
-	defer session.Close()
-	normalized, err := session.Run(
-		map[tf.Output]*tf.Tensor{input: tensor},
-		[]tf.Output{output},
-		nil)
+
+	decoded, _, err := image.Decode(bytes.NewReader(imageData))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode image: %v", err)
 	}
-	return normalized[0], nil
+
+	resized := resizeImage(decoded, config.InputWidth, config.InputHeight)
+	tensorData := make([][][][]float32, 1)
+	tensorData[0] = make([][][]float32, config.InputHeight)
+
+	for y := 0; y < config.InputHeight; y++ {
+		tensorData[0][y] = make([][]float32, config.InputWidth)
+		for x := 0; x < config.InputWidth; x++ {
+			r, g, b, _ := resized.At(x, y).RGBA()
+			tensorData[0][y][x] = []float32{
+				(float32(r>>8) - config.InputMean) / config.InputScale,
+				(float32(g>>8) - config.InputMean) / config.InputScale,
+				(float32(b>>8) - config.InputMean) / config.InputScale,
+			}
+		}
+	}
+
+	tensor, err := tf.NewTensor(tensorData)
+	if err != nil {
+		return nil, fmt.Errorf("create image tensor: %v", err)
+	}
+	return tensor, nil
 }
 
-// Creates a graph to decode, rezise and normalize an image
-func makeTransformImageGraph(imageFormat string) (graph *tf.Graph, input, output tf.Output, err error) {
-	const (
-		H, W  = 224, 224
-		Mean  = float32(117)
-		Scale = float32(1)
-	)
-	s := op.NewScope()
-	input = op.Placeholder(s, tf.String)
-	// Decode PNG or JPEG
-	var decode tf.Output
-	if imageFormat == "png" {
-		decode = op.DecodePng(s, input, op.DecodePngChannels(3))
-	} else {
-		decode = op.DecodeJpeg(s, input, op.DecodeJpegChannels(3))
+func resizeImage(src image.Image, width, height int) *image.RGBA {
+	dst := image.NewRGBA(image.Rect(0, 0, width, height))
+	bounds := src.Bounds()
+
+	srcWidth := bounds.Dx()
+	srcHeight := bounds.Dy()
+	if srcWidth == 0 || srcHeight == 0 {
+		return dst
 	}
-	// Div and Sub perform (value-Mean)/Scale for each pixel
-	output = op.Div(s,
-		op.Sub(s,
-			// Resize to 224x224 with bilinear interpolation
-			op.ResizeBilinear(s,
-				// Create a batch containing a single image
-				op.ExpandDims(s,
-					// Use decoded pixel values
-					op.Cast(s, decode, tf.Float),
-					op.Const(s.SubScope("make_batch"), int32(0))),
-				op.Const(s.SubScope("size"), []int32{H, W})),
-			op.Const(s.SubScope("mean"), Mean)),
-		op.Const(s.SubScope("scale"), Scale))
-	graph, err = s.Finalize()
-	return graph, input, output, err
+
+	for y := 0; y < height; y++ {
+		srcY := bounds.Min.Y + int(math.Floor(float64(y)*float64(srcHeight)/float64(height)))
+		if srcY >= bounds.Max.Y {
+			srcY = bounds.Max.Y - 1
+		}
+		for x := 0; x < width; x++ {
+			srcX := bounds.Min.X + int(math.Floor(float64(x)*float64(srcWidth)/float64(width)))
+			if srcX >= bounds.Max.X {
+				srcX = bounds.Max.X - 1
+			}
+			dst.Set(x, y, src.At(srcX, srcY))
+		}
+	}
+
+	return dst
 }
